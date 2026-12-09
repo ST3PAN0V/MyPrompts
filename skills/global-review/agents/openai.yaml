@@ -1,0 +1,4 @@
+interface:
+  display_name: "Глобальное ревью"
+  short_description: "Критически оценить технический проект"
+  default_prompt: "Сделай глобальное ревью."

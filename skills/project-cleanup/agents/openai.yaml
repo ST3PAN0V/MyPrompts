@@ -1,0 +1,4 @@
+interface:
+  display_name: "Приведи в порядок"
+  short_description: "Упростить сопровождение, документацию и рабочие процессы"
+  default_prompt: "Приведи в порядок."
