@@ -1,0 +1,4 @@
+interface:
+  display_name: "Архитектурные практики"
+  short_description: "Выбрать паттерны и возможности текущего стека"
+  default_prompt: "Используй $architecture-guide для оценки архитектуры и вариантов рефакторинга."
