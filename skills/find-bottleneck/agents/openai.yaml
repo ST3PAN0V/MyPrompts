@@ -1,0 +1,4 @@
+interface:
+  display_name: "Найди узкое место"
+  short_description: "Найти причину задержки с помощью замеров"
+  default_prompt: "Используй $find-bottleneck, чтобы определить, где теряется время в обсуждаемом сценарии."
