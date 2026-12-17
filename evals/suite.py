@@ -7,6 +7,7 @@ import math
 import re
 import sys
 import unittest
+from collections import Counter
 from pathlib import Path
 from statistics import median
 from urllib.parse import unquote, urlsplit
@@ -15,6 +16,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("direct", "variant", "negative")
+METRICS = (
+    "seconds",
+    "tokens",
+    "document_reads",
+    "tool_calls",
+    "repeated_questions",
+    "iterations",
+)
 
 
 def require(ok, message):
@@ -61,19 +70,25 @@ def check_repo(root):
         body = path.read_text()
         require(body.strip(), f"Пустой файл {path}")
         # Check inline links and reference definitions in the repository's Markdown.
-        body = re.sub(r"^```.*?^```\s*$", "", body, flags=re.MULTILINE | re.DOTALL)
-        body = re.sub(r"(\x60+)[^\x60\n]*\1", "", body)
-        destination = r"(<[^>\n]+>|[^\s)]+)"
-        links = re.findall(r"\[[^\]\n]*\]\(" + destination, body)
-        definitions = dict(
-            re.findall(
-                r"^ {0,3}\[([^\]\n]+)\]:[ \t]*" + destination, body, re.MULTILINE
-            )
+        body = re.sub(
+            r"^ {0,3}(\x60{3,}|~{3,})[^\n]*\n.*?^ {0,3}\1[ \t]*$",
+            "",
+            body,
+            flags=re.MULTILINE | re.DOTALL,
         )
-        defined = {key.casefold() for key in definitions}
+        body = re.sub(r"(\x60+)[^\x60\n]*\1", "", body)
+        destination = r"(<[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)"
+        links = re.findall(r"\[[^\]\n]*\]\([ \t]*(?:\n[ \t]*)?" + destination, body)
+        definitions = re.findall(
+            r"^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?" + destination,
+            body,
+            re.MULTILINE,
+        )
+        defined = {key.casefold() for key, _ in definitions}
+        require(len(defined) == len(definitions), f"Повтор метки ссылки в {path}")
         for label, ref in re.findall(r"\[([^\]\n]+)\]\[([^\]\n]*)\]", body):
             require((ref or label).casefold() in defined, f"{path} → [{ref or label}]")
-        for href in [*links, *definitions.values()]:
+        for href in [*links, *(href for _, href in definitions)]:
             href = href.strip("<>")
             url = urlsplit(href)
             if url.scheme or url.netloc or not url.path:
@@ -108,13 +123,31 @@ def load_cases(root, skills):
             cases[name] = item
         covered.add(skill)
     require(covered == skills, f"Нет сценариев для {sorted(skills - covered)}")
-    digest = hashlib.sha256(json.dumps(entries, sort_keys=True).encode()).hexdigest()
-    return cases, digest
+    return cases, fingerprint(entries)
 
 
-def template(ids, digest):
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def selection_digest(ids, cases):
+    selected = {}
+    for key in ids:
+        item = cases[key]
+        kind = key.split(".")[1]
+        negative = kind == "negative"
+        selected[key] = [
+            item["skill"],
+            item[kind],
+            item["reject" if negative else "accept"],
+            negative and item.get("negative_no_skills", False),
+        ]
+    return fingerprint(selected)
+
+
+def template(ids, cases):
     return {
-        "suite": digest,
+        "suite": selection_digest(ids, cases),
         "revision": "",
         "model": "",
         "runs": [
@@ -123,8 +156,7 @@ def template(ids, digest):
                 "used": None,
                 "ok": None,
                 "evidence": "",
-                "seconds": None,
-                "tokens": None,
+                **dict.fromkeys(METRICS),
             }
             for key in ids
         ],
@@ -132,7 +164,6 @@ def template(ids, digest):
 
 
 def score(data, cases, digest, skills):
-    require(data["suite"] == digest, "Изменились задания или критерии")
     require(
         string(data["revision"]) and string(data["model"]), "Укажите версию и модель"
     )
@@ -148,14 +179,15 @@ def score(data, cases, digest, skills):
             (ok is None and used is None) or string(row["evidence"]),
             f"Нет основания {key}",
         )
-        for metric in ("seconds", "tokens"):
+        for metric in METRICS:
             value = row.get(metric)
             if value is not None:
-                require(
-                    type(value) in (float, int) and math.isfinite(value) and value >= 0,
-                    key,
+                seconds = (
+                    metric == "seconds"
+                    and type(value) is float
+                    and math.isfinite(value)
                 )
-                require(metric != "tokens" or type(value) is int, key)
+                require((type(value) is int or seconds) and value >= 0, key)
         expected = not key.endswith(".negative")
         route = None
         if used is not None:
@@ -166,11 +198,24 @@ def score(data, cases, digest, skills):
         results[key] = {
             "route": route,
             "behavior": ok,
-            "seconds": row.get("seconds"),
-            "tokens": row.get("tokens"),
+            "extra": None if used is None else set(used) - {cases[key]["skill"]},
+            **{metric: row.get(metric) for metric in METRICS},
         }
     require(results, "Нет результатов")
+    # Older templates also used the full digest for subsets.
+    require(
+        data["suite"] == digest or data["suite"] == selection_digest(results, cases),
+        "Изменились задания или критерии",
+    )
     return results
+
+
+def summarize(rows, ids, metric):
+    if metric == "extra":
+        counts = Counter(name for key in ids for name in rows[key]["extra"])
+        details = ", ".join(f"{k} × {n}" for k, n in sorted(counts.items()))
+        return f"{counts.total()} ({details})" if counts else "0"
+    return median(rows[key][metric] for key in ids)
 
 
 def report(rows, previous=None, *, behavior_only=False):
@@ -204,20 +249,27 @@ def report(rows, previous=None, *, behavior_only=False):
                 if previous[k][metric] is False and rows[k][metric] is True
             ]
             print(f"  Регрессии {regressed}, улучшения {gained}")
-    for metric in ("seconds", "tokens"):
+    for metric in ("extra", *METRICS):
         ids = [
             k
             for k in rows
             if rows[k][metric] is not None
             and (previous is None or previous[k][metric] is not None)
         ]
-        if ids:
-            before = (
-                f"{median(previous[k][metric] for k in ids)} → " if previous else ""
-            )
-            print(
-                f"{metric} медиана по {len(ids)}: {before}{median(rows[k][metric] for k in ids)}"
-            )
+        if not ids:
+            if metric == "extra" or any(
+                row[metric] is not None
+                for group in (rows, previous or {})
+                for row in group.values()
+            ):
+                print(f"{metric} нет сопоставимых данных")
+            continue
+        label = "дополнительные навыки" if metric == "extra" else "медиана"
+        before = f"{summarize(previous, ids, metric)} → " if previous else ""
+        print(
+            f"{metric} {label} по {len(ids)}/{len(rows)}: "
+            f"{before}{summarize(rows, ids, metric)}"
+        )
     return 1 if bad else 2 if unknown else 0
 
 
@@ -256,7 +308,7 @@ def main():
     ids = (args.ids if args.action == "template" else args.only) or list(cases)
     require(len(set(ids)) == len(ids) and set(ids) <= cases.keys(), "Неверная выборка")
     if args.action == "template":
-        print(json.dumps(template(ids, digest), ensure_ascii=False, indent=2))
+        print(json.dumps(template(ids, cases), ensure_ascii=False, indent=2))
         return 0
 
     def read(path):
