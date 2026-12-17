@@ -124,7 +124,7 @@ def replace(path, before, after, staging):
         tmp.unlink(missing_ok=True)
 
 
-def sync(home, folder, apply):
+def sync(home, folder, apply, prune=False):
     if git("status", "--porcelain", "--untracked-files=normal"):
         raise ValueError("Нужна чистая рабочая копия MyPrompts.")
     override = home / "AGENTS.override.md"
@@ -150,11 +150,8 @@ def sync(home, folder, apply):
     old_rules, old = snapshot(base)
     rules, target = snapshot(head) if head != base else (old_rules, old)
     removed = sorted(old.keys() - target.keys())
-    if removed:
-        raise ValueError(
-            f"В HEAD отсутствует {removed[0]}. Согласуйте удаление или перенос."
-        )
-    blocked = disabled(home / "config.toml") & {p.parts[0] for p in target}
+    managed = old | target
+    blocked = disabled(home / "config.toml") & {p.parts[0] for p in managed}
     if blocked:
         raise ValueError(f"Отключены в config.toml: {', '.join(sorted(blocked))}")
     if block[3].replace(b"\r\n", b"\n") not in (old_rules, rules):
@@ -163,11 +160,11 @@ def sync(home, folder, apply):
     body = (marker + rules + b"<!-- END MyPrompts -->").replace(b"\n", block[2])
     updated = original[: block.start()] + body + original[block.end() :]
 
-    local = local_files(folder, target)
+    local = local_files(folder, managed)
     for path in old:
-        if path.name == "SKILL.md" and path not in local:
+        if path.name == "SKILL.md" and path not in local and path in target:
             raise ValueError(f"Не найден установленный навык: {folder / path}")
-    conflicts = [p for p, data in local.items() if data not in (old.get(p), target[p])]
+    conflicts = [p for p, data in local.items() if data not in (old.get(p), target.get(p))]
     if conflicts:
         raise ValueError(
             "Локальные изменения или чужие файлы: " + ", ".join(map(str, conflicts))
@@ -176,17 +173,34 @@ def sync(home, folder, apply):
     print(f"{base} → {head}")
     for path in changes:
         print(folder / path)
+    obsolete = [p for p in removed if p in local]
+    for path in obsolete:
+        print(f"Убрать: {folder / path}")
     if updated != original:
         print(agents)
-    if not changes and updated == original:
+    if not changes and not obsolete and updated == original:
         print("Файлы уже соответствуют HEAD.")
         return
     if not apply:
         print("Проверка без записи. Для обновления добавьте --apply.")
         return
+    if removed and not prune:
+        raise ValueError("Для перехода с удалением ресурсов нужен --prune.")
     for path in changes:
         replace(folder / path, local.get(path), target[path], folder)
-    if local_files(folder, target) != target:
+    # Сначала устанавливаем новые ресурсы. Убираем лишь совпавшие со старой версией.
+    for path in obsolete:
+        file = folder / path
+        if file.resolve() != file or file.read_bytes() != old[path]:
+            raise ValueError(f"Изменён старый ресурс: {file}")
+        file.unlink()
+    retained = {d for p in target for d in p.parents}
+    retired = {d for p in removed for d in p.parents} - retained
+    for directory in sorted(retired, key=lambda p: len(p.parts), reverse=True):
+        path = folder / directory
+        if path.exists():
+            path.rmdir()
+    if local_files(folder, managed) != target:
         raise ValueError("Повторная проверка навыков не прошла. SHA не обновлён.")
     if updated != original:
         replace(agents, original, updated, home)
@@ -202,12 +216,14 @@ if __name__ == "__main__":
     )
     parser.add_argument("--skills-dir", type=Path, default="~/.agents/skills")
     parser.add_argument("--apply", action="store_true", help="записать изменения")
+    parser.add_argument("--prune", action="store_true", help="убрать устаревшие управляемые файлы")
     args = parser.parse_args()
     try:
         sync(
             args.codex_home.expanduser().absolute(),
             args.skills_dir.expanduser().absolute(),
             args.apply,
+            args.prune,
         )
     except (ValueError, OSError, RuntimeError) as error:
         sys.exit(f"Обновление остановлено. {error}")

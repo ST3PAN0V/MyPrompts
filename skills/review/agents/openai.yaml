@@ -1,4 +1,4 @@
 interface:
-  display_name: "Локальное ревью"
-  short_description: "Проверить изменения текущей задачи и их последствия"
-  default_prompt: "Сделай ревью."
+  display_name: "Ревью"
+  short_description: "Проверь изменения или весь проект"
+  default_prompt: "Сделай ревью изменений."

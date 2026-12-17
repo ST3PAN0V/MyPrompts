@@ -39,6 +39,7 @@ class Update(unittest.TestCase):
             output = subprocess.check_output(["git", "-C", repo, *args], env=self.env)
             return output.decode().strip()
 
+        self.git = git
         git("init", "-q", "--object-format=" + algorithm)
         git("config", "user.name", "Test")
         git("config", "user.email", "test@example.org")
@@ -153,6 +154,30 @@ class Update(unittest.TestCase):
                 before = self.state()
                 self.assertIn(expected, self.run_cli("--apply", ok=False))
                 self.assertEqual(before, self.state())
+
+    def test_retire_skill_with_conflict_and_resume(self):
+        self.install()
+        self.git("rm", "-qr", "skills/a")
+        self.git("commit", "-qm", "retire a")
+        before = self.state()
+        self.assertIn("Убрать", self.run_cli())
+        self.assertIn("--prune", self.run_cli("--apply", ok=False))
+        self.assertEqual(before, self.state())
+        self.asset.write_text("custom")
+        conflict = self.state()
+        self.assertIn("a/assets/item", self.run_cli("--apply", "--prune", ok=False))
+        self.assertEqual(conflict, self.state())
+        self.asset.write_text("old\n")
+        # Прерывание после удаления первого файла старого навыка.
+        (self.skills / "a/SKILL.md").unlink()
+        self.run_cli("--apply", "--prune")
+        self.assertFalse((self.skills / "a").exists())
+        self.assertEqual((self.skills / "other/SKILL.md").read_text(), "custom")
+        self.assertEqual((self.skills / "b/SKILL.md").read_text(), "new\n")
+        self.assertIn(self.git("rev-parse", "HEAD"), self.rules.read_text())
+        applied = self.state()
+        self.run_cli("--apply")
+        self.assertEqual(applied, self.state())
 
     def test_interruption_and_change_before_verification(self):
         self.install()

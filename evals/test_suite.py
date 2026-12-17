@@ -50,6 +50,20 @@ class ScoringTests(unittest.TestCase):
             negative.update(used=[], ok=True)
             self.assertEqual(report(self.read(), old), 2)
 
+    def test_other_scope_can_require_same_skill_and_changed_criteria(self):
+        del self.item["negative_no_skills"]
+        self.item["negative_same_skill"] = True
+        self.digest = fingerprint([self.item])
+        self.data["suite"] = self.digest
+        self.assertFalse(self.read()["90.negative"]["route"])
+        self.data["runs"][1]["used"] = ["target"]
+        self.assertTrue(self.read()["90.negative"]["route"])
+        self.data["suite"] = template(self.cases, self.cases)["suite"]
+        self.item["negative_same_skill"] = False
+        self.digest = fingerprint([self.item])
+        with self.assertRaises(ValueError):
+            self.read()
+
     def test_unmatched_suites_missing_results_and_duplicate_rows_are_rejected(self):
         old = self.read()
         self.data["suite"] = "changed"

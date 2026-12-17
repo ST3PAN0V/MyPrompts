@@ -106,9 +106,11 @@ def load_cases(root, skills):
     cases, covered, prompts = {}, set(), set()
     for item in entries:
         require(
-            set(item) - {"negative_no_skills"}
+            set(item) - {"negative_no_skills", "negative_same_skill"}
             == {"id", "skill", "accept", "reject", *KINDS}
-            and type(item.get("negative_no_skills", False)) is bool,
+            and type(item.get("negative_no_skills", False)) is bool
+            and type(item.get("negative_same_skill", False)) is bool
+            and not (item.get("negative_no_skills") and item.get("negative_same_skill")),
             "Поля сценария",
         )
         key, skill = item["id"], item["skill"]
@@ -143,6 +145,8 @@ def selection_digest(ids, cases):
             item["reject" if negative else "accept"],
             negative and item.get("negative_no_skills", False),
         ]
+        if negative and item.get("negative_same_skill"):
+            selected[key].append("same_skill")
     return fingerprint(selected)
 
 
@@ -189,7 +193,7 @@ def score(data, cases, digest, skills):
                     and math.isfinite(value)
                 )
                 require((type(value) is int or seconds) and value >= 0, key)
-        expected = not key.endswith(".negative")
+        expected = not key.endswith(".negative") or cases[key].get("negative_same_skill", False)
         route = None
         if used is not None:
             if not expected and cases[key].get("negative_no_skills"):
