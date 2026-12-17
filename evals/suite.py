@@ -62,9 +62,13 @@ def check_repo(root):
         require(body.strip(), f"Пустой файл {path}")
         # Check inline links and reference definitions in the repository's Markdown.
         body = re.sub(r"^```.*?^```\s*$", "", body, flags=re.MULTILINE | re.DOTALL)
-        links = re.findall(r"\[[^\]\n]*\]\(([^ )\n]+)", body)
+        body = re.sub(r"(\x60+)[^\x60\n]*\1", "", body)
+        destination = r"(<[^>\n]+>|[^\s)]+)"
+        links = re.findall(r"\[[^\]\n]*\]\(" + destination, body)
         definitions = dict(
-            re.findall(r"^ {0,3}\[([^\]\n]+)\]:[ \t]*([^\s]+)", body, re.MULTILINE)
+            re.findall(
+                r"^ {0,3}\[([^\]\n]+)\]:[ \t]*" + destination, body, re.MULTILINE
+            )
         )
         defined = {key.casefold() for key in definitions}
         for label, ref in re.findall(r"\[([^\]\n]+)\]\[([^\]\n]*)\]", body):

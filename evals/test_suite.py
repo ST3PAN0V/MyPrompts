@@ -93,6 +93,10 @@ class RepositoryTests(unittest.TestCase):
             skill.write_text(body)
             with contextlib.redirect_stdout(io.StringIO()):
                 check_repo(root)
+                (skill.parent / "two words.md").write_text("# Details")
+                example = "`[example](absent.md)`\n[Guide](<two words.md>)\n"
+                skill.write_text(body + example)
+                check_repo(root)
                 skill.write_text(body.replace("---", "---invalid", 1))
                 with self.assertRaises(ValueError):
                     check_repo(root)
