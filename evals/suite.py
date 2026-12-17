@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import subprocess
 import sys
 import unittest
 from collections import Counter
@@ -297,6 +298,11 @@ def main():
             tests.countTestCases() > 0
             and unittest.TextTestRunner().run(tests).wasSuccessful(),
             "Не прошли проверки оценивания",
+        )
+        sync_test = ROOT / "scripts/test_sync.py"
+        require(
+            subprocess.run([sys.executable, "-B", sync_test]).returncode == 0,
+            "Не прошли проверки обновления на временном профиле",
         )
         print(
             f"Проверена структура {len(cases)} запросов. Поведение модели не оценивалось."
