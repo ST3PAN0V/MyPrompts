@@ -33,7 +33,9 @@ def check_repo(root):
             continue
         name = folder.name
         path = folder / "SKILL.md"
-        parts = path.read_text().split("---", 2)
+        parts = re.split(
+            r"^---[ \t]*$", path.read_text(), maxsplit=2, flags=re.MULTILINE
+        )
         require(len(parts) == 3 and not parts[0].strip() and parts[2].strip(), path)
         meta = yaml.safe_load(parts[1])
         require(
@@ -58,7 +60,17 @@ def check_repo(root):
     for path in paths:
         body = path.read_text()
         require(body.strip(), f"Пустой файл {path}")
-        for href in re.findall(r"\[[^\]\n]*\]\(([^ )\n]+)", body):
+        # Check inline links and reference definitions in the repository's Markdown.
+        body = re.sub(r"^```.*?^```\s*$", "", body, flags=re.MULTILINE | re.DOTALL)
+        links = re.findall(r"\[[^\]\n]*\]\(([^ )\n]+)", body)
+        definitions = dict(
+            re.findall(r"^ {0,3}\[([^\]\n]+)\]:[ \t]*([^\s]+)", body, re.MULTILINE)
+        )
+        defined = {key.casefold() for key in definitions}
+        for label, ref in re.findall(r"\[([^\]\n]+)\]\[([^\]\n]*)\]", body):
+            require((ref or label).casefold() in defined, f"{path} → [{ref or label}]")
+        for href in [*links, *definitions.values()]:
+            href = href.strip("<>")
             url = urlsplit(href)
             if url.scheme or url.netloc or not url.path:
                 continue
@@ -74,7 +86,10 @@ def load_cases(root, skills):
     cases, covered, prompts = {}, set(), set()
     for item in entries:
         require(
-            set(item) == {"id", "skill", "accept", "reject", *KINDS}, "Поля сценария"
+            set(item) - {"negative_no_skills"}
+            == {"id", "skill", "accept", "reject", *KINDS}
+            and type(item.get("negative_no_skills", False)) is bool,
+            "Поля сценария",
         )
         key, skill = item["id"], item["skill"]
         require(string(key) and re.fullmatch(r"\d{2,}", key) and skill in skills, key)
@@ -138,7 +153,12 @@ def score(data, cases, digest, skills):
                 )
                 require(metric != "tokens" or type(value) is int, key)
         expected = not key.endswith(".negative")
-        route = None if used is None else (cases[key]["skill"] in used) == expected
+        route = None
+        if used is not None:
+            if not expected and cases[key].get("negative_no_skills"):
+                route = not used
+            else:
+                route = (cases[key]["skill"] in used) == expected
         results[key] = {
             "route": route,
             "behavior": ok,
@@ -149,11 +169,13 @@ def score(data, cases, digest, skills):
     return results
 
 
-def report(rows, previous=None):
+def report(rows, previous=None, *, behavior_only=False):
     if previous is not None:
         require(rows.keys() == previous.keys(), "Наборы запусков различаются")
     bad, unknown = False, False
-    for metric in ("route", "behavior"):
+    if behavior_only:
+        print("Оценивается только результат, выбор навыка исключён")
+    for metric in ("behavior",) if behavior_only else ("route", "behavior"):
         failures = [k for k, v in rows.items() if v[metric] is False]
         gaps = [k for k, v in rows.items() if v[metric] is None]
         passed = len(rows) - len(failures) - len(gaps)
@@ -161,6 +183,12 @@ def report(rows, previous=None):
         bad |= bool(failures)
         unknown |= bool(gaps)
         if previous is not None:
+            missing = [k for k in rows if previous[k][metric] is None]
+            unknown |= bool(missing)
+            comparable = [k for k in rows if k not in missing and k not in gaps]
+            print(
+                f"  Пар с данными {len(comparable)}/{len(rows)}, пропуски в исходной версии {missing}"
+            )
             regressed = [
                 k
                 for k in rows
@@ -199,6 +227,7 @@ def main():
     grade.add_argument("result", type=Path)
     grade.add_argument("--baseline", type=Path)
     grade.add_argument("--only", nargs="+")
+    grade.add_argument("--behavior-only", action="store_true")
     args = parser.parse_args()
     skills = {p.name for p in (ROOT / "skills").iterdir() if p.is_dir()}
     if args.action == "check":
@@ -233,10 +262,18 @@ def main():
             rows.keys() == set(ids), "Неполный прогон или выборка не совпадает с --only"
         )
         print(f"{data['revision']} / {data['model']} / {len(rows)} из {len(cases)}")
-        return rows
+        return data, rows
 
-    previous = read(args.baseline) if args.baseline else None
-    return report(read(args.result), previous)
+    previous = None
+    if args.baseline:
+        base, previous = read(args.baseline)
+    data, rows = read(args.result)
+    if previous is not None:
+        require(
+            base["model"] == data["model"] or base["revision"] == data["revision"],
+            "Одновременно изменены версия и модель. Меняйте один фактор.",
+        )
+    return report(rows, previous, behavior_only=args.behavior_only)
 
 
 if __name__ == "__main__":

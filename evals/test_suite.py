@@ -2,9 +2,11 @@
 
 import contextlib
 import io
+import tempfile
+from pathlib import Path
 import unittest
 
-from suite import ROOT, load_cases, report, score, template
+from suite import ROOT, check_repo, load_cases, report, score, template
 
 
 class ScoringTests(unittest.TestCase):
@@ -54,3 +56,46 @@ class ScoringTests(unittest.TestCase):
         self.data["runs"][0]["evidence"] = ""
         with self.assertRaises(ValueError):
             self.read()
+
+    def test_missing_baseline_cannot_confirm_a_comparison(self):
+        new = self.read()
+        for row in self.data["runs"]:
+            row.update(used=None, ok=None, evidence="")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(report(new, self.read()), 2)
+
+    def test_behavior_only_does_not_count_deliberate_omission_as_regression(self):
+        old = self.read()
+        self.data["runs"][0].update(used=[])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(report(self.read(), old, behavior_only=True), 0)
+        self.assertNotIn("route", output.getvalue())
+
+    def test_no_skills_rule_catches_unrelated_workflows(self):
+        self.data["runs"][1].update(used=["global-review"])
+        self.assertFalse(self.read()["03.negative"]["route"])
+
+
+class RepositoryTests(unittest.TestCase):
+    def test_bad_frontmatter_and_reference_link_break_the_check(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name in ("README.md", "AGENTS.md", "global/AGENTS.md"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("# Sample")
+            skill = root / "skills/review/SKILL.md"
+            (skill.parent / "agents").mkdir(parents=True)
+            (skill.parent / "agents/openai.yaml").write_text(
+                "interface: {display_name: a, short_description: b, default_prompt: c}"
+            )
+            body = "---\nname: review\ndescription: Check changes\n---\n# Review\n"
+            skill.write_text(body)
+            with contextlib.redirect_stdout(io.StringIO()):
+                check_repo(root)
+                skill.write_text(body.replace("---", "---invalid", 1))
+                with self.assertRaises(ValueError):
+                    check_repo(root)
+                skill.write_text(body + "\n[Подробнее][guide]\n\n[guide]: nowhere.md\n")
+                with self.assertRaises(ValueError):
+                    check_repo(root)
