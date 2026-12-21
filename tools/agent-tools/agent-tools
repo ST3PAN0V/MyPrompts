@@ -1,0 +1,381 @@
+#!/usr/bin/python3 -I
+"""Short, explicit reads for coding agents. Never rewrites other commands."""
+
+import argparse
+import collections
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def read(args, view):
+    path = args.file
+    view.read_args = args
+    if args.lines or args.find is not None:
+        start, end = 1, sys.maxsize
+        if args.lines:
+            start, end = map(int, args.lines.split(":"))
+            if not 1 <= start <= end:
+                raise ValueError("Ожидается диапазон от 1 до N")
+        found = False
+        with path.open(errors="replace") as stream:
+            for n, line in enumerate(stream, 1):
+                if n > end:
+                    break
+                if n >= start and (args.find is None or args.find in line):
+                    print(f"{n}: {line}", end="" if line.endswith("\n") else "\n")
+                    found = True
+        if not found:
+            print("Нет подходящих строк.")
+        return 0 if found else 1
+    if path.suffix not in navigation.PY | navigation.JS:
+        raise ValueError("Используйте agent-tools read FILE --lines A:B или --find ТЕКСТ.")
+    source = path.read_bytes()
+    rows = navigation.symbols_for_read(path, source)
+    if not args.symbol:
+        view.outline_hash = hashlib.sha256(source).hexdigest()
+    if args.symbol:
+        rows = [r for r in rows if r[0] == args.symbol or r[0].endswith("." + args.symbol)]
+        if not rows:
+            raise ValueError("Символ не найден. Запустите read без имени.")
+        if len(rows) == 1:
+            _, first, end = rows[0]
+            view.location = (first, end)
+            sys.stdout.buffer.writelines(source.splitlines(True)[first - 1 : end])
+            return 0
+    for name, first, end in rows:
+        print(f"{first}-{end} {name}")
+    if args.symbol:
+        raise ValueError("Несколько совпадений. Уточните имя или диапазон.")
+    if not rows:
+        raise ValueError("Нет определений. Используйте --lines A:B.")
+
+
+def diff(rest):
+    if rest[:1] in (["--help"], ["-h"]):
+        print("agent-tools diff [--symbols | --full] [--cached | REV [REV]] [-- PATH ...]")
+        return
+    git = ["git", "--no-pager", "diff", "--no-color", "--no-ext-diff"]
+    if rest[:1] == ["--full"]:
+        return subprocess.run(git + rest[1:], stdout=sys.stdout, stderr=sys.stderr).returncode
+
+    # Keep index and working-tree changes separate even if they cancel each other.
+    if not rest:
+        for label, extra in (("INDEX", ["--cached"]), ("WORKTREE", [])):
+            data = subprocess.check_output(git + ["--numstat"] + extra, stderr=sys.stderr)
+            if data:
+                sys.stdout.buffer.write(label.encode() + b"\n" + data)
+        new = subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "--full-name", ":/"],
+            stderr=sys.stderr,
+        )
+        if new:
+            sys.stdout.buffer.write(b"UNTRACKED\n" + new)
+        return
+    if "--" not in rest or rest[-1] == "--":
+        return subprocess.run(
+            git + ["--numstat"] + rest, stdout=sys.stdout, stderr=sys.stderr
+        ).returncode
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(git + ["-U1"] + rest, stdout=output, stderr=sys.stderr)
+        size = output.seek(0, os.SEEK_END)
+        output.seek(0)
+        if size <= 16000:
+            sys.stdout.buffer.write(output.read())
+        else:
+            print(
+                f"Патч {size} байт. Только список файлов. Для полного патча используйте agent-tools diff --full",
+                flush=True,
+            )
+            return (
+                subprocess.run(
+                    git + ["--numstat"] + rest, stdout=sys.stdout, stderr=sys.stderr
+                ).returncode
+                or result.returncode
+            )
+    return result.returncode
+
+
+def capture(path=None):
+    if path:
+        return open(path, "x+b", opener=lambda name, flags: os.open(name, flags, 0o600))
+    return tempfile.NamedTemporaryFile(prefix="agent-tools-", suffix=".log", delete=False)
+
+
+LEVEL = re.compile(r"\b(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|CRITICAL|FATAL|PANIC)\b", re.I)
+HTTP = re.compile(r'\bHTTP(?:/\d(?:\.\d)?)?["\s:=]+([1-5]\d\d)\b', re.I)
+STAMP = re.compile(r"^\[?\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)?\]?\s*")
+URGENT = ("PANIC", "FATAL", "CRITICAL", "ERROR", "WARN", "HTTP", "OTHER")
+
+
+def classify(line):
+    level = None
+    status = None
+    message = line
+    if line.startswith("{"):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            return "OTHER", set(), line
+        # Classify structured events by fields, never by key names in serialized JSON.
+        fields = {k.lower(): v for k, v in event.items()}
+        for name in ("level", "levelname", "severity", "severitytext", "log.level"):
+            level = LEVEL.fullmatch(str(fields.get(name)))
+            if level:
+                break
+        for name in ("http_status", "status_code", "statuscode", "status"):
+            if re.fullmatch(r"[1-5]\d\d", str(fields.get(name))):
+                status = str(fields[name])
+                break
+        message = str(fields.get("message", fields.get("msg", "")))
+    else:
+        level = LEVEL.search(line)
+    codes = set(HTTP.findall(message))
+    if status:
+        codes.add(status)
+    label = level[1].upper() if level else "OTHER"
+    if label == "WARNING":
+        label = "WARN"
+    return label, codes, STAMP.sub("", line)
+
+
+def logs(args, view):
+    levels = collections.Counter()
+    codes = collections.Counter()
+    groups = collections.defaultdict(dict)
+    last = {}
+    first_http_error = {}
+    omitted = collections.Counter()
+    source = args.file
+    if not source:
+        with capture() as saved:
+            shutil.copyfileobj(sys.stdin.buffer, saved)
+            source = Path(saved.name)
+        ctx.announce_log(view, source)
+    with source.open("rb") as stream:
+        if args.op == "monitor":
+            view.monitor = ctx.Memory(source, "monitor", view.no_memory)
+            records = ctx.follow(stream, view.monitor)
+        else:
+            records = ((n, b.decode(errors="replace")) for n, b in enumerate(stream, 1))
+        latest = None
+        for n, line in records:
+            line = line.strip()
+            if not line:
+                continue
+            latest = (n, line)
+            label, statuses, msg = classify(line)
+            levels[label] += 1
+            codes.update(statuses)
+            for code in statuses:
+                if int(code) >= 400:
+                    first_http_error.setdefault(code, n)
+            if label not in URGENT:
+                if not any(int(code) >= 400 for code in statuses):
+                    continue
+                label = "HTTP"
+            # Bound memory even when every line contains a distinct identifier.
+            samples = groups[label]
+            text = msg if len(msg) <= 320 else msg[:190] + " … " + msg[-120:]
+            last[label] = (n, text)
+            if text in samples:
+                samples[text][0] += 1
+            elif len(samples) < 2048:
+                samples[text] = [1, n]
+            else:
+                omitted[label] += 1
+    if args.op == "monitor" and latest is None:
+        return
+    if args.op == "monitor":
+        print(f"По L{latest[0]}.", end=" ")
+    print("Строки", sum(levels.values()), *(f"{k}×{n}" for k, n in sorted(levels.items())))
+    if codes:
+        print(
+            "HTTP",
+            *(
+                f"{k}×{n}" + (f"@L{first_http_error[k]}" if k in first_http_error else "")
+                for k, n in sorted(codes.items())
+            ),
+        )
+    # Surface rare groups and the final event at each severity, with line numbers.
+    for label in URGENT:
+        if label not in last:
+            continue
+        rows = sorted((count, n, msg) for msg, (count, n) in groups[label].items())
+        for count, n, msg in rows[:5]:
+            print(f"L{n} ×{count} {msg}")
+        if len(rows) > 5 or omitted[label]:
+            n, msg = last[label]
+            print(f"{label}: показана выборка, последнее L{n} {msg}")
+    if omitted:
+        print(f"Вне групп примеров {sum(omitted.values())} строк. Счётчики по всему потоку.")
+    if args.op == "monitor" and latest:
+        n, line = latest
+        print(f"Последняя L{n} {line[:240]}" + ("…" if len(line) > 240 else ""))
+
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+TOTAL = re.compile(
+    r"^(?:=+\s*)?(?:no tests ran|\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?|reruns?)\b).*?\bin \d+(?:\.\d+)?s\b",
+    re.I,
+)
+BAD_TOTAL = re.compile(r"\b[1-9]\d* (?:failed|errors?)\b", re.I)
+DETAIL = re.compile(
+    r"^(?:SKIPPED|XFAIL|XPASS|FAILED|ERROR|FAIL)\b|\b(?:skip(?:ped)?|disabled|deselected|[\w.]*warning[s]?|xfail(?:ed)?|xpass(?:ed)?)\b",
+    re.I,
+)
+CAUSE = re.compile(
+    r"^E\s{2,}|\b(?:[\w.]*error[s]?|[\w.]*exception|fatal\w*|fail(?:ed|ure[s]?)?|panic|traceback|denied|cannot|missing|timed? out|timeout)\b|\*\*\*",
+    re.I,
+)
+
+
+def report(stream, rc):
+    totals = []
+    tail = collections.deque(maxlen=6)
+    examples = collections.defaultdict(list)
+    counts = collections.Counter()
+    broken = False
+    stream.seek(0)
+    for n, raw in enumerate(stream, 1):
+        line = ANSI.sub("", raw.decode(errors="replace")).strip()
+        if (
+            not line
+            or line.startswith("-- Docs: ")
+            or re.fullmatch(
+                r"=+ (?:FAILURES|ERRORS|warnings summary|short test summary info) =+", line
+            )
+        ):
+            continue
+        row = (n, line if len(line) <= 380 else line[:230] + " … " + line[-140:])
+        tail.append(row)
+        if TOTAL.match(line):
+            totals.append(row)
+            broken |= bool(BAD_TOTAL.search(line))
+            continue
+        if line.startswith(("FAILED ", "ERROR ", "SKIPPED ", "XFAIL ", "XPASS ")):
+            kind = line.split()[0]
+            broken |= kind == "FAILED" or (kind == "ERROR" and "::" in line)
+        elif CAUSE.search(line):
+            kind = "диагностика"
+        elif DETAIL.search(line):
+            kind = "предупреждения и пропуски"
+        else:
+            continue
+        counts[kind] += 1
+        sample = examples[kind]
+        if len(sample) < 9:
+            sample.append(row)
+        else:
+            sample[-1] = row
+    if broken and not rc:
+        print("ВНИМАНИЕ: есть признаки сбоя при коде 0. Сверьте каждый этап по журналу.")
+    selected = set(totals)
+    for kind, rows in examples.items():
+        selected.update(rows)
+        if counts[kind] > len(rows):
+            print(f"{kind}: ещё {counts[kind] - len(rows)} строк в журнале после L{rows[-2][0]}.")
+    if rc and (not totals or not BAD_TOTAL.search(totals[-1][1])):
+        selected.update(tail)
+    elif not totals or tail[-1] != totals[-1]:
+        selected.update(list(tail)[-2:])
+    for num, line in sorted(selected):
+        print(f"L{num} {line}")
+
+
+def run_command(op, argv, view):
+    opts = argparse.ArgumentParser(
+        prog="agent-tools " + op, usage="%(prog)s [--save FILE] -- COMMAND ..."
+    )
+    opts.add_argument("--save", type=Path)
+    if "--" not in argv or argv.index("--") == len(argv) - 1:
+        opts.error("Укажите -- и исходную команду")
+    pos = argv.index("--")
+    args = opts.parse_args(argv[:pos])
+    with capture(args.save) as stream:
+        ctx.announce_log(view, stream.name, custom=args.save is not None)
+        rc = subprocess.run(argv[pos + 1 :], stdout=stream, stderr=subprocess.STDOUT).returncode
+        if op == "test":
+            report(stream, rc)
+        else:
+            stream.seek(0)
+            shutil.copyfileobj(stream, sys.stdout.buffer)
+            if stream.tell():
+                print()
+    print(f"exit={rc}")
+    return rc if rc >= 0 else 128 - rc
+
+
+def main(argv, view):
+    if argv[:1] and argv[0] in ("map", "calls", "callers"):
+        return navigation.command(argv)
+    if argv[:2] == ["diff", "--symbols"]:
+        return navigation.diff_symbols(argv[2:])
+    if argv and argv[0] in ("test", "run"):
+        if argv[1:] in (["-h"], ["--help"]):
+            print(f"agent-tools {argv[0]} [--save NEW_FILE] -- COMMAND [ARG ...]")
+            return
+        return run_command(argv[0], argv[1:], view)
+    if argv[:1] == ["diff"]:
+        return diff(argv[1:])
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Prefix with --tokens N, --full or --no-memory. Default: 1000 tokens, monitor: 400.",
+    )
+    sub = parser.add_subparsers(dest="op", required=True)
+    sub.add_parser("map", help="Project files, --symbols, --signatures, --find NAME")
+    sub.add_parser("calls", help="Calls inside a Python or JavaScript definition")
+    sub.add_parser("callers", help="Candidate call sites by name across the project")
+    rd = sub.add_parser(
+        "read", help="Python/JS outline or exact symbol. Any text by line or literal."
+    )
+    rd.add_argument("file", type=Path)
+    mode = rd.add_mutually_exclusive_group()
+    mode.add_argument("symbol", nargs="?")
+    mode.add_argument("--lines", metavar="A:B")
+    mode.add_argument("--find", metavar="TEXT")
+    sub.add_parser("logs", help="Whole log counts and examples from a file or stdin").add_argument(
+        "file", nargs="?", type=Path
+    )
+    sub.add_parser("diff", help="Index, worktree, new paths, --symbols, --full")
+    sub.add_parser("test", help="[--save NEW_FILE] -- COMMAND ...")
+    sub.add_parser(
+        "run", help="Run once, preserve exit and full log: [--save NEW_FILE] -- COMMAND ..."
+    )
+    sub.add_parser("monitor", help="Summary since the last read in this chat").add_argument(
+        "file", type=Path
+    )
+    sub.add_parser("forget", help="Forget this chat's reads and offsets").add_argument(
+        "file", type=Path, nargs="?"
+    )
+    brief = sub.add_parser("handoff", help="Prepare a short handoff locally, with Git state")
+    for key in ("goal", "done", "checks", "risk", "next"):
+        brief.add_argument("--" + key, required=key in ("goal", "next"))
+    args = parser.parse_args(argv)
+    if args.op == "forget":
+        return ctx.forget(args.file)
+    if args.op == "handoff":
+        return ctx.handoff(args)
+    return read(args, view) if args.op == "read" else logs(args, view)
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import context_output as ctx
+    import navigation
+
+    try:
+        sys.exit(ctx.invoke(main, sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(1)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except (OSError, SyntaxError, ValueError) as error:
+        sys.exit(str(error))

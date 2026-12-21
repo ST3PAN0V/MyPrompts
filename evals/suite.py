@@ -65,7 +65,7 @@ def check_repo(root):
     require(skills, "Не найдены навыки")
     count = 0
     paths = [root / "README.md", root / "AGENTS.md", root / "global/AGENTS.md"]
-    for directory in ("docs", "skills", "evals"):
+    for directory in ("docs", "skills", "evals", "tools"):
         paths.extend((root / directory).rglob("*.md"))
     for path in paths:
         body = path.read_text()
@@ -302,6 +302,10 @@ def main():
             tests.countTestCases() > 0
             and unittest.TextTestRunner().run(tests).wasSuccessful(),
             "Не прошли проверки оценивания",
+        )
+        require(
+            subprocess.run([sys.executable, "-IB", ROOT / "tools/agent-tools/test_install.py"]).returncode == 0,
+            "Не прошла проверка подключения agent-tools",
         )
         sync_test = ROOT / "scripts/test_sync.py"
         require(
