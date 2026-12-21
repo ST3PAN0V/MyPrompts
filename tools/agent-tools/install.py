@@ -1,4 +1,4 @@
-"""Install the optional CLI and its independent Codex instructions. Preview by default."""
+"""Install only the CLI and its Codex instructions. Preview by default."""
 
 import argparse
 import hashlib
@@ -128,7 +128,7 @@ def active_profile(home):
     return override if override.exists() or override.is_symlink() else home / "AGENTS.md"
 
 
-def install(prefix, home, apply):
+def install(prefix, home, apply, *, base_profile=None, before_activate=None):
     profile = active_profile(home)
     link = prefix / "bin" / PROGRAM
     base = prefix / "share/myprompts" / PROGRAM
@@ -137,10 +137,17 @@ def install(prefix, home, apply):
             raise ValueError(f"Ожидается обычный каталог вне исходников утилиты: {folder}")
     original = read(profile)
     incoming = (SOURCE / "CONTEXT.md").read_bytes()
-    updated = rules(original or b"", incoming)
+    contents = original or b""
+    if base_profile is not None:
+        expected_path, expected_bytes, contents = base_profile
+        if profile != expected_path or original != expected_bytes:
+            raise ValueError("Профиль изменился после проверки MyPrompts.")
+    updated = rules(contents, incoming)
     old = current(link)
     if old is not None:
-        previous = (link.parent / old).absolute()
+        previous = Path(os.path.abspath(link.parent / old))
+        if link.resolve() != previous:
+            raise ValueError(f"Непрямая ссылка: {link}")
         if previous == prefix / "lib" / PROGRAM / PROGRAM:
             if any((previous.parent / f).read_bytes() != (SOURCE / f).read_bytes() for f in CODE):
                 raise ValueError("Локальная версия agent-tools отличается. Проверьте вручную.")
@@ -184,6 +191,9 @@ def install(prefix, home, apply):
         if active_profile(home) != profile or current(link) != old or read(profile) != original:
             raise ValueError("Профиль или команда изменились во время установки.")
 
+    if before_activate is not None:
+        ensure_unchanged()
+        before_activate()
     if old == target and updated == original:
         ensure_unchanged()
         print("Уже установлено.")

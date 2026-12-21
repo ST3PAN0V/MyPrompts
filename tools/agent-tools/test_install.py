@@ -107,7 +107,13 @@ class Installation(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(override.read_bytes(), b"Local preferences")
         self.command.unlink()
+        legacy = self.prefix / "lib/agent-tools"
+        legacy.mkdir(parents=True)
+        for name in install.CODE:
+            shutil.copyfile(install.SOURCE / name, legacy / name)
+        self.command.symlink_to("../lib/agent-tools/agent-tools")
         self.apply()
+        self.assertNotEqual(self.command.resolve(), legacy / "agent-tools")
         self.assertTrue(override.read_bytes().startswith(b"Local preferences"))
         self.assertEqual(override.read_bytes().count(install.TITLE), 1)
         self.assertEqual(self.profile.read_bytes(), self.original.replace(b"monitor", b"custom"))

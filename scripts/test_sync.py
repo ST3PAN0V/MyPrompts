@@ -94,6 +94,89 @@ class Update(unittest.TestCase):
             if p.is_file()
         }
 
+    def new_profile(self):
+        self.install()
+        shutil.rmtree(self.skills / "a")
+        self.rules.write_bytes(b"personal\r\n")
+        shutil.copytree(
+            Path(sync.__file__).resolve().parents[1] / "tools/agent-tools",
+            self.repo / "tools/agent-tools",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        self.git("add", "tools")
+        self.git("commit", "-qm", "include agent-tools")
+        self.env["PIP_NO_INDEX"] = "1"
+        return self.home.parent / ".local/bin/agent-tools"
+
+    def test_new_profile_default_conflicts_and_opt_out(self):
+        command = self.new_profile()
+        before = self.state()
+        self.assertIn(str(command), self.run_cli())
+        self.assertFalse(command.parent.exists())
+        self.assertEqual(self.state(), before)
+        command.parent.mkdir(parents=True)
+        command.write_text("custom")
+        self.assertIn("Команда уже занята", self.run_cli("--apply", ok=False))
+        self.assertEqual(self.state(), before)
+        self.run_cli("--apply", "--without-agent-tools")
+        installed = self.state()
+        self.assertTrue(self.rules.read_bytes().startswith(b"personal\r\n"))
+        self.assertEqual(self.rules.read_bytes().count(b"BEGIN MyPrompts"), 1)
+        self.assertNotIn(b"agent-tools", self.rules.read_bytes())
+        self.assertEqual(self.asset.read_text(), "new\n")
+        self.run_cli("--apply")
+        self.assertEqual(self.state(), installed)
+        self.assertIn("Команда уже занята", self.run_cli("--with-agent-tools", ok=False))
+        self.assertEqual(command.read_text(), "custom")
+
+    def test_new_profile_combined_install_and_retry(self):
+        command = self.new_profile()
+        self.rules.unlink()
+        (self.home / "AGENTS.md").unlink()
+        self.home.rmdir()
+        source = self.repo / "tools/agent-tools/install.py"
+        installed = sync.run_path(str(source))["install"]
+        # Keep the actual installer, profile and CLI. Stub only dependency downloads and checks.
+        with (
+            patch.object(sync, "ROOT", self.repo),
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sync, "run_path", return_value={"install": installed}),
+            patch.dict(installed.__globals__, run=lambda *a, **k: None),
+            redirect_stdout(None),
+        ):
+
+            def apply(**kwargs):
+                sync.sync(self.home, self.skills, True, **kwargs)
+
+            with patch.dict(installed.__globals__, build=lambda *a: self.fail("build failed")):
+                with self.assertRaisesRegex(AssertionError, "build failed"):
+                    apply()
+            self.assertFalse(command.is_symlink())
+            self.assertFalse(self.home.exists())
+            self.assertFalse(self.asset.exists())
+            apply()
+            profile = self.home / "AGENTS.md"
+            self.assertEqual(profile.read_bytes().count(b"BEGIN MyPrompts"), 1)
+            self.assertEqual(profile.read_bytes().count(b"<!-- agent-tools sha256="), 1)
+            self.assertTrue(command.is_file())
+            self.assertEqual(self.asset.read_text(), "new\n")
+            before = self.state()
+            target = command.readlink()
+            apply()
+            apply(tools=False)
+            self.assertEqual(self.state(), before)
+            self.assertEqual(command.readlink(), target)
+            intact = profile.read_bytes()
+            self.asset.unlink()
+            for token in (b"monitor", b"<!-- agent-tools sha256=", b"<!-- /agent-tools -->"):
+                with self.subTest(damage=token):
+                    changed = intact.replace(token, b"changed")
+                    profile.write_bytes(changed)
+                    with self.assertRaises(ValueError):
+                        apply()
+                    self.assertFalse(self.asset.exists())
+                    self.assertEqual(profile.read_bytes(), changed)
+
     def test_preview_apply_repeat_and_repair(self):
         for algorithm in ("sha1", "sha256"):
             with self.subTest(algorithm=algorithm):
@@ -136,9 +219,7 @@ class Update(unittest.TestCase):
                     (self.skills / "b").mkdir()
                     (self.skills / "b/SKILL.md").write_text("custom")
                 elif reason == "personal":
-                    self.rules.write_bytes(
-                        self.rules.read_bytes().replace(b"old", b"mine")
-                    )
+                    self.rules.write_bytes(self.rules.read_bytes().replace(b"old", b"mine"))
                 elif reason == "changed":
                     self.asset.write_text("custom")
                 elif reason == "disabled":
