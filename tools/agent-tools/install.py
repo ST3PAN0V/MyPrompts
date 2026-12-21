@@ -29,6 +29,10 @@ TITLE = "## Контекст Codex".encode()
 HEADING = re.compile(r"^[ \t]*#{1,6}[ \t]+Контекст[ \t]+Codex[ \t]*#*[ \t]*\r?$", re.I | re.M)
 
 
+def has_block(data):
+    return START in data or END in data
+
+
 def rules(original, incoming):
     """Own only our block. Adopt a previous unmarked section only on an exact match."""
     newline = b"\r\n" if b"\r\n" in original else b"\n"
@@ -38,7 +42,7 @@ def rules(original, incoming):
     checksum = hashlib.sha256(body).hexdigest().encode()
     block = (START + checksum + b" -->\n" + body + END).replace(b"\n", newline)
     headings = HEADING.findall(original.decode("utf-8-sig"))
-    if START in original or END in original:
+    if has_block(original):
         match = re.search(
             re.escape(START) + rb"([a-f0-9]{64}) -->\r?\n(.*?)" + re.escape(END), original, re.S
         )
@@ -128,21 +132,29 @@ def active_profile(home):
     return override if override.exists() or override.is_symlink() else home / "AGENTS.md"
 
 
-def install(prefix, home, apply, *, base_profile=None, before_activate=None):
-    profile = active_profile(home)
+def replace(path, before, after, staging):
+    # При прерывании временный файл останется вне каталогов навыков.
+    stream = tempfile.NamedTemporaryFile(dir=staging, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(after)
+        if path.resolve() != path or read(path) != before:
+            raise ValueError(f"Путь изменился во время обновления: {path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if before is not None:
+            tmp.chmod(path.stat().st_mode & 0o777)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def prepare_command(prefix, incoming, apply):
     link = prefix / "bin" / PROGRAM
     base = prefix / "share/myprompts" / PROGRAM
-    for folder in (base, link.parent, home):
+    for folder in (base, link.parent):
         if folder.resolve() != folder or folder.is_relative_to(SOURCE):
             raise ValueError(f"Ожидается обычный каталог вне исходников утилиты: {folder}")
-    original = read(profile)
-    incoming = (SOURCE / "CONTEXT.md").read_bytes()
-    contents = original or b""
-    if base_profile is not None:
-        expected_path, expected_bytes, contents = base_profile
-        if profile != expected_path or original != expected_bytes:
-            raise ValueError("Профиль изменился после проверки MyPrompts.")
-    updated = rules(contents, incoming)
     old = current(link)
     if old is not None:
         previous = Path(os.path.abspath(link.parent / old))
@@ -172,9 +184,7 @@ def install(prefix, home, apply, *, base_profile=None, before_activate=None):
     release = base / version.hexdigest()
     target = release / PROGRAM
     print(f"{link} → {target}", flush=True)
-    print(f"{profile} — " + ("обновить" if updated != original else "без изменений"), flush=True)
     if not apply:
-        print("Без записи и сети. Установка и проверка — с --apply.")
         return
     base.mkdir(parents=True, exist_ok=True)
     if release.exists():
@@ -186,53 +196,94 @@ def install(prefix, home, apply, *, base_profile=None, before_activate=None):
             build(stage, sources)
             check(stage, sources)
             stage.rename(release)
+    return link, old, target
 
-    def ensure_unchanged():
-        if active_profile(home) != profile or current(link) != old or read(profile) != original:
-            raise ValueError("Профиль или команда изменились во время установки.")
 
-    if before_activate is not None:
-        ensure_unchanged()
-        before_activate()
-    if old == target and updated == original:
-        ensure_unchanged()
-        print("Уже установлено.")
-        return
-    link.parent.mkdir(parents=True, exist_ok=True)
-    home.mkdir(parents=True, exist_ok=True)
-    with (
-        tempfile.TemporaryDirectory(dir=link.parent) as tmp,
-        tempfile.TemporaryDirectory(dir=home) as conf,
-    ):
-        pending = Path(tmp) / PROGRAM
-        pending.symlink_to(target)
-        staged = Path(conf) / profile.name
-        staged.write_bytes(updated)
-        staged.chmod(profile.stat().st_mode & 0o777 if original is not None else 0o600)
-        ensure_unchanged()
-        pending.replace(link)
-        try:
-            if updated != original:
-                staged.replace(profile)
-        except BaseException:
-            if old is None:
-                link.unlink()
-            else:
-                pending.symlink_to(old)
-                pending.replace(link)
-            raise
-    print("Установлены agent-tools и правила. Проверьте PATH и откройте новый чат.")
+class Profile:
+    """One snapshot and one activation for standalone and combined installs."""
+
+    def __init__(self, home):
+        self.home = home
+        self.path = active_profile(home)
+        if self.path.resolve() != self.path or home.is_relative_to(SOURCE):
+            raise ValueError(f"Нужен обычный путь к профилю вне исходников: {self.path}")
+        self.before = read(self.path)
+        self.contents = self.before or b""
+        self.command = None
+
+    def prepare(self, prefix, apply):
+        if prefix is not None:
+            incoming = (SOURCE / "CONTEXT.md").read_bytes()
+            self.contents = rules(self.contents, incoming)
+            self.command = prepare_command(prefix, incoming, apply)
+        print(f"{self.path} — " + ("обновить" if self.contents != self.before else "без изменений"))
+        if not apply:
+            print("Без записи и сети. Установка и проверка — с --apply.")
+
+    def _verify_profile(self):
+        if active_profile(self.home) != self.path or read(self.path) != self.before:
+            raise ValueError("Правила изменились во время установки.")
+
+    def verify(self):
+        self._verify_profile()
+        if self.command:
+            link, old, _ = self.command
+            if current(link) != old:
+                raise ValueError("Команда или её настройки изменились во время установки.")
+
+    def _write(self):
+        self._verify_profile()
+        if self.contents != self.before:
+            self.home.mkdir(parents=True, exist_ok=True)
+            replace(self.path, self.before, self.contents, self.home)
+
+    def activate(self):
+        if not self.command:
+            return self._write()
+        link, old, target = self.command
+        if old == target:
+            self.verify()
+            return self._write()
+        link.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=link.parent) as tmp:
+            pending = Path(tmp) / PROGRAM
+            pending.symlink_to(target)
+            self.verify()
+            pending.replace(link)
+            try:
+                self._write()
+            except BaseException:
+                if current(link) == target:
+                    if old is None:
+                        link.unlink()
+                    else:
+                        pending.symlink_to(old)
+                        pending.replace(link)
+                raise
+
+
+def install(prefix, home, apply):
+    profile = Profile(home)
+    profile.prepare(prefix, apply)
+    if apply:
+        profile.activate()
+        print("agent-tools проверен. Проверьте PATH и откройте новый чат.")
+
+
+def parser(description):
+    def path(value):
+        return Path(value).expanduser().absolute()
+
+    cli = argparse.ArgumentParser(description=description, allow_abbrev=False)
+    cli.add_argument("--prefix", type=path, default="~/.local", help="префикс agent-tools")
+    cli.add_argument("--codex-home", type=path, default=os.getenv("CODEX_HOME") or "~/.codex")
+    cli.add_argument("--apply", action="store_true", help="записать изменения")
+    return cli
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--prefix", type=Path, default="~/.local")
-    parser.add_argument("--codex-home", type=Path, default=os.getenv("CODEX_HOME") or "~/.codex")
-    parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args()
+    args = parser(__doc__).parse_args()
     try:
-        install(
-            args.prefix.expanduser().absolute(), args.codex_home.expanduser().absolute(), args.apply
-        )
+        install(args.prefix, args.codex_home, args.apply)
     except (ValueError, OSError, subprocess.CalledProcessError) as err:
         sys.exit(f"Установка остановлена. {err}")

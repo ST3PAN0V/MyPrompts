@@ -29,6 +29,14 @@ class Installation(unittest.TestCase):
         self.original += b"\r\n<!-- BEGIN MyPrompts -->\r\nMain\r\n<!-- END MyPrompts -->\r\n"
         self.profile.write_bytes(self.original)
 
+    def legacy_command(self):
+        legacy = self.prefix / "lib/agent-tools"
+        legacy.mkdir(parents=True)
+        for name in install.CODE:
+            shutil.copyfile(install.SOURCE / name, legacy / name)
+        self.command.symlink_to("../lib/agent-tools/agent-tools")
+        return legacy / "agent-tools"
+
     def apply(self, write=True):
         with contextlib.redirect_stdout(io.StringIO()):
             install.install(self.prefix, self.home, write)
@@ -91,6 +99,22 @@ class Installation(unittest.TestCase):
         self.assertEqual(self.profile.read_bytes(), before)
 
     @patch.object(install, "run")
+    def test_profile_write_failure_restores_previous_command(self, run):
+        def refuse(profile, *args):
+            self.assertEqual(profile, self.profile)
+            self.assertTrue(self.command.is_file())
+            raise OSError("no space")
+
+        for old in (None, Path("../lib/agent-tools/agent-tools")):
+            if old:
+                self.legacy_command()
+            with self.subTest(old=old), patch.object(install, "replace", refuse):
+                with self.assertRaisesRegex(OSError, "no space"):
+                    self.apply()
+                self.assertEqual(install.current(self.command), old)
+                self.assertEqual(self.profile.read_bytes(), self.original)
+
+    @patch.object(install, "run")
     def test_conflicts_and_override(self, run):
         self.profile.write_bytes(self.original.replace(install.TITLE, "#  Контекст Codex".encode()))
         with self.assertRaises(ValueError):
@@ -107,13 +131,9 @@ class Installation(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(override.read_bytes(), b"Local preferences")
         self.command.unlink()
-        legacy = self.prefix / "lib/agent-tools"
-        legacy.mkdir(parents=True)
-        for name in install.CODE:
-            shutil.copyfile(install.SOURCE / name, legacy / name)
-        self.command.symlink_to("../lib/agent-tools/agent-tools")
+        previous = self.legacy_command()
         self.apply()
-        self.assertNotEqual(self.command.resolve(), legacy / "agent-tools")
+        self.assertNotEqual(self.command.resolve(), previous)
         self.assertTrue(override.read_bytes().startswith(b"Local preferences"))
         self.assertEqual(override.read_bytes().count(install.TITLE), 1)
         self.assertEqual(self.profile.read_bytes(), self.original.replace(b"monitor", b"custom"))

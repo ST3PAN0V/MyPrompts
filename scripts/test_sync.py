@@ -12,6 +12,11 @@ from unittest.mock import patch
 
 import sync
 
+sys.path.insert(0, str(sync.ROOT / "tools/agent-tools"))
+import install  # noqa: E402
+
+sys.path.pop(0)
+
 
 class Update(unittest.TestCase):
     def install(self, algorithm="sha1"):
@@ -26,6 +31,11 @@ class Update(unittest.TestCase):
         (repo / "skills/a/assets").mkdir(parents=True)
         (repo / "scripts").mkdir()
         shutil.copyfile(sync.__file__, repo / "scripts/sync.py")
+        shutil.copytree(
+            install.SOURCE,
+            repo / "tools/agent-tools",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
 
         self.env = {
             "PATH": os.environ["PATH"],
@@ -98,15 +108,16 @@ class Update(unittest.TestCase):
         self.install()
         shutil.rmtree(self.skills / "a")
         self.rules.write_bytes(b"personal\r\n")
-        shutil.copytree(
-            Path(sync.__file__).resolve().parents[1] / "tools/agent-tools",
-            self.repo / "tools/agent-tools",
-            ignore=shutil.ignore_patterns("__pycache__"),
-        )
-        self.git("add", "tools")
-        self.git("commit", "-qm", "include agent-tools")
         self.env["PIP_NO_INDEX"] = "1"
         return self.home.parent / ".local/bin/agent-tools"
+
+    def test_dirty_installer_is_not_loaded_even_for_preview(self):
+        self.install()
+        (self.repo / "tools/agent-tools/install.py").write_text("raise RuntimeError('loaded')\n")
+        before = self.state()
+        for flags in ((), ("--without-agent-tools",)):
+            self.assertIn("чистая рабочая копия", self.run_cli(*flags, ok=False))
+        self.assertEqual(self.state(), before)
 
     def test_new_profile_default_conflicts_and_opt_out(self):
         command = self.new_profile()
@@ -134,22 +145,20 @@ class Update(unittest.TestCase):
         self.rules.unlink()
         (self.home / "AGENTS.md").unlink()
         self.home.rmdir()
-        source = self.repo / "tools/agent-tools/install.py"
-        installed = sync.run_path(str(source))["install"]
         # Keep the actual installer, profile and CLI. Stub only dependency downloads and checks.
         with (
             patch.object(sync, "ROOT", self.repo),
             patch.dict(os.environ, self.env, clear=True),
-            patch.object(sync, "run_path", return_value={"install": installed}),
-            patch.dict(installed.__globals__, run=lambda *a, **k: None),
+            patch.object(install, "SOURCE", self.repo / "tools/agent-tools"),
+            patch.object(install, "run"),
             redirect_stdout(None),
         ):
 
             def apply(**kwargs):
                 sync.sync(self.home, self.skills, True, **kwargs)
 
-            with patch.dict(installed.__globals__, build=lambda *a: self.fail("build failed")):
-                with self.assertRaisesRegex(AssertionError, "build failed"):
+            with patch.object(install, "build", side_effect=OSError("build failed")):
+                with self.assertRaisesRegex(OSError, "build failed"):
                     apply()
             self.assertFalse(command.is_symlink())
             self.assertFalse(self.home.exists())
@@ -262,7 +271,7 @@ class Update(unittest.TestCase):
 
     def test_interruption_and_change_before_verification(self):
         self.install()
-        write = sync.replace
+        write = install.replace
 
         def interrupted(*args):
             write(*args)
@@ -277,11 +286,11 @@ class Update(unittest.TestCase):
             patch.dict(os.environ, self.env, clear=True),
             redirect_stdout(None),
         ):
-            with patch.object(sync, "replace", interrupted), self.assertRaises(OSError):
+            with patch.object(install, "replace", interrupted), self.assertRaises(OSError):
                 sync.sync(self.home, self.skills, True)
             self.assertIn(self.old, self.rules.read_text())
             self.assertEqual((self.skills / "a/SKILL.md").read_text(), "new\n")
-            with patch.object(sync, "replace", changed), self.assertRaises(ValueError):
+            with patch.object(install, "replace", changed), self.assertRaises(ValueError):
                 sync.sync(self.home, self.skills, True)
             self.assertIn(self.old, self.rules.read_text())
             self.assertEqual(self.asset.read_text(), "external edit")

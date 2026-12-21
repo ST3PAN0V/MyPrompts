@@ -1,13 +1,10 @@
 """Установка и обновление MyPrompts из чистого Git HEAD. Без --apply только проверка."""
 
-import argparse
 import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from runpy import run_path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "https://github.com/ST3PAN0V/MyPrompts"
@@ -30,6 +27,19 @@ def git(*args):
             f"Git не выполнил {args[0]}. Нужна локальная история от установленного SHA до HEAD."
         )
     return result.stdout
+
+
+def load_installer():
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("Нужна чистая рабочая копия MyPrompts.")
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(ROOT / "tools/agent-tools"))
+    try:
+        import install
+
+        return install
+    finally:
+        sys.path.pop(0)
 
 
 def snapshot(sha):
@@ -101,37 +111,13 @@ def local_files(folder, expected):
     return found
 
 
-def replace(path, before, after, staging):
-    # При прерывании временный файл останется вне каталогов навыков.
-    stream = tempfile.NamedTemporaryFile(dir=staging, delete=False)
-    tmp = Path(stream.name)
-    try:
-        with stream:
-            stream.write(after)
-        if path.resolve() != path or (path.read_bytes() if path.exists() else None) != before:
-            raise ValueError(f"Путь изменился во время обновления: {path}")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if before is not None:
-            tmp.chmod(path.stat().st_mode & 0o777)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-
-
-def profile(home):
-    override = home / "AGENTS.override.md"
-    return override if override.exists() or override.is_symlink() else home / "AGENTS.md"
-
-
 def sync(home, folder, apply, prune=False, *, tools=None, prefix=None):
-    if git("status", "--porcelain", "--untracked-files=normal"):
-        raise ValueError("Нужна чистая рабочая копия MyPrompts.")
-    agents = profile(home)
-    for path in (agents, folder):
-        if path.resolve() != path or path.is_relative_to(ROOT):
-            raise ValueError(f"Нужен обычный путь вне исходного репозитория: {path}")
-    before = agents.read_bytes() if agents.exists() else None
-    original = before or b""
+    installer = load_installer()
+    profile = installer.Profile(home)
+    agents = profile.path
+    if agents.is_relative_to(ROOT) or folder.resolve() != folder or folder.is_relative_to(ROOT):
+        raise ValueError("Нужны обычные пути к профилю и навыкам вне MyPrompts.")
+    original = profile.contents
     block = BLOCK.search(original)
     if any(
         original.count(tag) != int(block is not None)
@@ -157,14 +143,10 @@ def sync(home, folder, apply, prune=False, *, tools=None, prefix=None):
         left, right = original + (newline * 2 if original else b""), newline
     marker = f"<!-- BEGIN MyPrompts | SHA: {head} | {SOURCE} -->\n".encode()
     body = (marker + rules + b"<!-- END MyPrompts -->").replace(b"\n", newline)
-    updated = left + body + right
+    profile.contents = left + body + right
     if tools is None:
         # A partial marker must go through the installer's conflict check.
-        tools = (
-            not block
-            or b"<!-- agent-tools sha256=" in original
-            or b"<!-- /agent-tools -->" in original
-        )
+        tools = not block or installer.has_block(original)
     removed = sorted(old.keys() - target.keys())
     managed = old | target
     blocked = disabled(home / "config.toml") & {p.parts[0] for p in managed}
@@ -184,71 +166,52 @@ def sync(home, folder, apply, prune=False, *, tools=None, prefix=None):
     obsolete = [p for p in removed if p in local]
     for path in obsolete:
         print(f"Убрать: {folder / path}")
-    if updated != original:
-        print(agents)
     if apply and removed and not prune:
         raise ValueError("Для перехода с удалением ресурсов нужен --prune.")
-
-    def write_skills():
-        if (
-            profile(home) != agents
-            or git("rev-parse", "HEAD").decode().strip() != head
-            or git("status", "--porcelain", "--untracked-files=normal")
-        ):
-            raise ValueError("Профиль или версия MyPrompts изменились. Повторите проверку.")
-        folder.mkdir(parents=True, exist_ok=True)
-        for path in changes:
-            replace(folder / path, local.get(path), target[path], folder)
-        # Сначала устанавливаем новые ресурсы. Убираем лишь совпавшие со старой версией.
-        for path in obsolete:
-            file = folder / path
-            if file.resolve() != file or file.read_bytes() != old[path]:
-                raise ValueError(f"Изменён старый ресурс: {file}")
-            file.unlink()
-        retained = {d for p in target for d in p.parents}
-        retired = {d for p in removed for d in p.parents} - retained
-        for directory in sorted(retired, key=lambda p: len(p.parts), reverse=True):
-            path = folder / directory
-            if path.exists():
-                path.rmdir()
-        if local_files(folder, managed) != target:
-            raise ValueError("Повторная проверка навыков не прошла. SHA не обновлён.")
 
     if tools:
         prefix = prefix or Path.home() / ".local"
         if prefix.is_relative_to(ROOT):
             raise ValueError("Для команды нужен каталог вне MyPrompts.")
-        # The CLI installer checks dependencies before enabling either block.
-        install = run_path(str(ROOT / "tools/agent-tools/install.py"))["install"]
-        install(
-            prefix,
-            home,
-            apply,
-            base_profile=(agents, before, updated),
-            before_activate=write_skills,
-        )
     else:
+        prefix = None
         print("agent-tools и его правила не изменяются.")
-        if not changes and not obsolete and updated == original:
-            print("Файлы уже соответствуют HEAD.")
-            return
-        if not apply:
-            print("Проверка без записи. Для установки добавьте --apply.")
-            return
-        write_skills()
-        if updated != original:
-            home.mkdir(parents=True, exist_ok=True)
-            replace(agents, before, updated, home)
-        if agents.read_bytes() != updated:
-            raise ValueError(f"Проверьте содержимое {agents}.")
-        print("Файлы MyPrompts обновлены.")
+    profile.prepare(prefix, apply)
+    if not apply:
+        return
+    profile.verify()
+    if git("rev-parse", "HEAD").decode().strip() != head or git(
+        "status", "--porcelain", "--untracked-files=normal"
+    ):
+        raise ValueError("Версия MyPrompts изменилась. Повторите проверку.")
+    folder.mkdir(parents=True, exist_ok=True)
+    for path in changes:
+        installer.replace(folder / path, local.get(path), target[path], folder)
+    # Сначала устанавливаем новые ресурсы. Убираем лишь совпавшие со старой версией.
+    for path in obsolete:
+        file = folder / path
+        if file.resolve() != file or file.read_bytes() != old[path]:
+            raise ValueError(f"Изменён старый ресурс: {file}")
+        file.unlink()
+    retained = {d for p in target for d in p.parents}
+    retired = {d for p in removed for d in p.parents} - retained
+    for directory in sorted(retired, key=lambda p: len(p.parts), reverse=True):
+        path = folder / directory
+        if path.exists():
+            path.rmdir()
+    if local_files(folder, managed) != target:
+        raise ValueError("Повторная проверка навыков не прошла. SHA не обновлён.")
+
+    profile.activate()
+    print("Файлы MyPrompts проверены и соответствуют HEAD.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--codex-home", type=Path, default=os.getenv("CODEX_HOME") or "~/.codex")
+    try:
+        parser = load_installer().parser(__doc__)
+    except (ValueError, OSError) as error:
+        sys.exit(f"Обновление остановлено. {error}")
     parser.add_argument("--skills-dir", type=Path, default="~/.agents/skills")
-    parser.add_argument("--prefix", type=Path, default="~/.local", help="префикс agent-tools")
     choice = parser.add_mutually_exclusive_group()
     choice.add_argument(
         "--without-agent-tools",
@@ -263,17 +226,16 @@ if __name__ == "__main__":
         help="добавить agent-tools к ранее установленным правилам",
     )
     parser.set_defaults(tools=None)
-    parser.add_argument("--apply", action="store_true", help="записать изменения")
     parser.add_argument("--prune", action="store_true", help="убрать устаревшие управляемые файлы")
     args = parser.parse_args()
     try:
         sync(
-            args.codex_home.expanduser().absolute(),
+            args.codex_home,
             args.skills_dir.expanduser().absolute(),
             args.apply,
             args.prune,
             tools=args.tools,
-            prefix=args.prefix.expanduser().absolute(),
+            prefix=args.prefix,
         )
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as error:
         sys.exit(f"Обновление остановлено. {error}")
