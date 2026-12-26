@@ -42,12 +42,15 @@ class Installation(unittest.TestCase):
             install.install(self.prefix, self.home, write)
 
     @patch.object(install, "run")
+    @patch.dict("os.environ", PYTEST_ADDOPTS="-q")
     def test_existing_rules_activation_and_update(self, run):
         self.apply(False)
         self.assertFalse(self.prefix.exists())
         self.assertEqual(self.profile.read_bytes(), self.original)
         run.assert_not_called()
         self.apply()
+        check = next(call for call in run.call_args_list if "check_impact.py" in str(call.args[0]))
+        self.assertFalse("PYTEST_ADDOPTS" in check.kwargs["env"])
         first = self.command.resolve()
         profile = self.profile.read_bytes()
         self.assertEqual(profile.count(install.TITLE), 1)

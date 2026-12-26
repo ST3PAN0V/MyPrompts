@@ -110,6 +110,7 @@ def check(folder, sources):
     with tempfile.TemporaryDirectory() as tmp:
         # Do not let an inherited GIT_DIR, index or template redirect the test repository.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.pop("PYTEST_ADDOPTS", None)
         env.update(TMPDIR=tmp, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         for name in ("check_navigation.py", "check_context.py", "check_impact.py"):
             run(folder / name, cwd=tmp, env=env)

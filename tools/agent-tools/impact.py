@@ -3,6 +3,7 @@
 import argparse
 import ast
 import fnmatch
+import glob
 import os
 import shlex
 import subprocess
@@ -53,8 +54,36 @@ def words(value):
     raise ValueError("Ожидается строка или список строк в pyproject.toml.")
 
 
-def pytest_files(root, files, options):
-    # Explicit file arguments can bypass pytest's normal directory exclusions.
+def conftest_ignores(root, files, changed):
+    """Read literal exclusions from the working tree and the last commit."""
+    configs = {p for p in files | changed if p.name == "conftest.py"}
+    for path in configs:
+        if path in files:
+            yield from literal_ignores(path, (root / path).read_bytes())
+        if path in changed and has_head(root) and git(root, "ls-tree", "HEAD", "--", str(path)):
+            yield from literal_ignores(path, git(root, "show", f"HEAD:{path}"))
+
+
+def literal_ignores(path, raw):
+    if b"collect_ignore" not in raw:
+        return
+    for node in ast.parse(raw).body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if not isinstance(target, ast.Name) or target.id not in {
+                "collect_ignore",
+                "collect_ignore_glob",
+            }:
+                continue
+            if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+                for item in node.value.elts:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        yield target.id, path.parent / item.value
+
+
+def pytest_files(root, files, options, ignores):
     parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
     parser.add_argument("--ignore", action="append", default=[])
     parser.add_argument("--ignore-glob", action="append", default=[])
@@ -64,14 +93,26 @@ def pytest_files(root, files, options):
             "Проверьте addopts в pyproject.toml: лишние пути или отдельные значения. "
             "Для значений используйте --параметр=значение."
         )
-    roots = [str(root / r) for r in words(options.get("testpaths", []))]
+    for key, path in ignores:
+        (opts.ignore if key == "collect_ignore" else opts.ignore_glob).append(path)
+    testpaths = words(options.get("testpaths", []))
+    roots = set()
+    for pattern in testpaths:
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise ValueError("Укажите testpaths внутри репозитория относительно корня.")
+        roots.update(Path(p) for p in glob.iglob(pattern, root_dir=root, recursive=True))
+    norecurse = words(
+        options.get("norecursedirs", "*.egg .* _darcs build CVS dist node_modules venv {arch}")
+    )
     patterns = words(options.get("python_files", ["test_*.py", "*_test.py"]))
     excluded = {os.path.normpath(root / name) for name in opts.ignore}
     globs = [os.path.normpath(root / name) for name in opts.ignore_glob]
     for p in files:
         if p.suffix != ".py" or not any(p.match(pat) for pat in patterns):
             continue
-        if roots and not any((root / q).match(r) for r in roots for q in (p, *p.parents)):
+        if testpaths and not roots.intersection((p, *p.parents)):
+            continue
+        if any(d.match(pat) for d in p.parents if d.name for pat in norecurse):
             continue
         candidates = [str(root / q) for q in (p, *p.parents)]
         if excluded.intersection(candidates) or any(
@@ -94,11 +135,12 @@ def selection(root, files, changed):
     if path.is_symlink() or (cfg in changed and not path.is_file()):
         raise ValueError("Восстановите pyproject.toml и проверьте исключения тестов.")
     options, related = config(path.read_bytes()) if path.exists() else ({}, {})
-    tests = set(pytest_files(root, files, options))
+    ignores = list(conftest_ignores(root, files, changed))
+    tests = set(pytest_files(root, files, options, ignores))
     # A local edit must not silently enable tests excluded by the committed policy.
     if cfg in changed and has_head(root) and git(root, "ls-tree", "HEAD", "--", str(cfg)):
         original, _ = config(git(root, "show", "HEAD:pyproject.toml"))
-        tests.intersection_update(pytest_files(root, files, original))
+        tests.intersection_update(pytest_files(root, files, original, ignores))
     return options, related, tests
 
 
@@ -121,16 +163,29 @@ def python_deps(src, raw, modules, resources):
             yield from resources.get(node.value.rsplit("/", 1)[-1], ())
 
 
-def js_deps(src, raw, files):
+def js_deps(src, raw, files, resources):
     from javascript import field, parser, text
 
     tree = parser().parse(raw)
     if tree.root_node.has_error:
         raise ValueError
+    loads_files = b"readFile" in raw
+    builds_js_paths = loads_files and b".js" in raw
     todo = [tree.root_node]
     while todo:
         node = todo.pop()
         todo.extend(node.named_children)
+        if loads_files and node.type == "string":
+            # Node test harnesses also load fixtures and arrays of script names.
+            spec = text(node)[1:-1]
+            if spec.startswith(("./", "../")):
+                path = Path(os.path.normpath(src.parent / spec))
+                if path in files:
+                    yield path
+            elif "/" not in spec:
+                yield from resources.get(spec, ())
+                if builds_js_paths:
+                    yield from resources.get(spec + ".js", ())
         literal = None
         if node.type in {"import_statement", "export_statement"}:
             literal = field(node, "source")
@@ -160,6 +215,14 @@ def graph(root, files, known, options, related, tests):
     modules = defaultdict(set)
     resources = defaultdict(set)
     prefixes = [Path(), Path("src"), *map(Path, words(options.get("pythonpath", [])))]
+    if "--import-mode=importlib" not in words(options.get("addopts", "")):
+        # In prepend/append mode pytest adds the test package root to sys.path.
+        for test in tests:
+            directory = test.parent
+            while directory.name and directory / "__init__.py" in files:
+                directory = directory.parent
+            if directory not in prefixes:
+                prefixes.append(directory)
     for p in known:
         if p.suffix in JS | {".json", ".html", ".css"}:
             resources[p.name].add(p)
@@ -186,7 +249,7 @@ def graph(root, files, known, options, related, tests):
                         d / "__init__.py" for d in dep.parents if d / "__init__.py" in known
                     )
             else:
-                edges[src].update(js_deps(src, raw, known))
+                edges[src].update(js_deps(src, raw, known, resources))
         except (OSError, ValueError, SyntaxError, RecursionError):
             failed.append(src)
         if src in tests:
@@ -286,11 +349,45 @@ def focus(root, files, changed, op, names, limit):
     return start, symbol
 
 
+# Explicit test paths can bypass pytest's collection rules. Keep the project's
+# normal discovery and only narrow it. No collection or plugin loading in dry runs.
+PYTEST_RUNNER = """
+import sys
+from pathlib import Path
+import pytest
+
+selected = {Path(p).absolute() for p in sys.argv[1:]}
+del sys.argv[1:]
+allowed = selected | {d for p in selected for d in p.parents}
+
+class Selection:
+    def pytest_configure(self, config):
+        # A testpaths glob may expand to individual files. Collect their
+        # directories instead, so that pytest also applies its ignore rules.
+        roots = [Path(arg) for arg in config.args]
+        config.args[:] = list(dict.fromkeys(str(p.parent if p.is_file() else p) for p in roots))
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_ignore_collect(self, collection_path):
+        if collection_path not in allowed:
+            return True
+
+    @pytest.hookimpl(hookwrapper=True)
+    def pytest_collect_file(self, file_path):
+        # A project hook may have returned False before pytest_ignore_collect.
+        result = yield
+        if file_path not in selected:
+            result.force_result([])
+
+sys.exit(pytest.main(["-q"], plugins=[Selection()]))
+"""
+
+
 def run_selected(selected, args, parser, view, run_command, root):
     if not selected:
         print("Связанные pytest-тесты не найдены. Проверьте косвенные связи и полный набор.")
         return 5
-    show("pytest", selected, 0)
+    show("Кандидаты pytest до правил сбора проекта", selected, 0)
     if args.dry_run:
         return 0
     python = root / ".venv/bin/python"
@@ -304,13 +401,7 @@ def run_selected(selected, args, parser, view, run_command, root):
         path.is_symlink() or (path.is_file() and b"pytest]" in path.read_bytes()) for path in ini
     ):
         parser.error("Отдельный конфиг pytest: проверьте исключения и запустите test -- КОМАНДА.")
-    runner = [
-        str(python) if python.is_file() else "python3",
-        "-m",
-        "pytest",
-        "-q",
-        "--",
-    ]
+    runner = [str(python) if python.is_file() else "python3", "-c", PYTEST_RUNNER]
     save = ["--save", str(args.save)] if args.save else []
     return run_command("test", save + ["--", *runner, *map(str, selected)], view, cwd=root)
 

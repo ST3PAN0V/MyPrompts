@@ -1,7 +1,10 @@
 """Black-box checks in a disposable repository. No project modules or real runners."""
 
+import importlib.util
 import os
+import shlex
 import subprocess as sp
+import sys
 import tempfile
 from pathlib import Path
 
@@ -145,3 +148,86 @@ addopts = "--ignore=tests/test_real.py --ignore-glob tests/test_live_*.py"
     cli("test", "--affected", code=2)
     assert actual == Path("ran").read_text().splitlines()
     print("impact: cycles, Git changes, JS, pytest scope, dry run and exit status OK")
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    git("init", "-qb", "main")
+    save(
+        "pyproject.toml",
+        """
+[tool.pytest.ini_options]
+testpaths = ["services/**/tests"]
+norecursedirs = ["live"]
+""",
+    )
+    save("core.py", "value = 1")
+    for folder in ("services", "services/app", "services/ui/app", "services/.archived"):
+        save(folder + "/tests/test_main.py", "import core")
+    save(
+        "services/app/tests/conftest.py",
+        'collect_ignore = ["test_slow.py"]\ncollect_ignore_glob = ["test_external*"]',
+    )
+    for test in ("test_slow", "test_external_1", "live/test_payment"):
+        save("services/app/tests/" + test + ".py", "import core")
+    info = cli("test", "--affected", "--dry-run", "core.py")
+    assert [s.strip() for s in info.splitlines() if s.endswith(".py")] == [
+        "services/app/tests/test_main.py",
+        "services/tests/test_main.py",
+        "services/ui/app/tests/test_main.py",
+    ], info
+    save("services/app/tests/util.py", "value = 2")
+    save("services/app/tests/test_helper.py", "from util import value")
+    assert "test_helper.py" in cli("impact", "services/app/tests/util.py")
+    save("services/tests/test_web.py", 'case = "view.mjs"')
+    save(
+        "services/tests/view.mjs",
+        """
+import {readFileSync} from "node:fs"
+const data = readFileSync(new URL("./cases/demo.json", import.meta.url))
+const load = name => readFileSync(new URL("../ui/" + name + ".js", import.meta.url))
+const scripts = ["form", "panel"].map(load)
+""",
+    )
+    save("services/tests/cases/demo.json", "{}")
+    save("services/ui/form.js", "export const a = 1")
+    for resource in ("services/tests/cases/demo.json", "services/ui/form.js"):
+        assert "test_web.py" in cli("test", "--affected", "--dry-run", resource)
+    git("add", ".")
+    git("commit", "-qm", "ignore external cases")
+    Path("services/app/tests/conftest.py").unlink()
+    cli("test", "--affected", "--dry-run", "services/app/tests/test_slow.py", code=5)
+    print("impact: recursive discovery, ignores, sibling imports, JS resources OK")
+
+# The system interpreter used for installation need not have pytest.
+# Exercise actual collection as well when running under a pytest environment.
+if importlib.util.find_spec("pytest") is not None:
+    with tempfile.TemporaryDirectory() as work:
+        os.chdir(work)
+        git("init", "-qb", "main")
+        os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        save(".gitignore", ".venv/\n")
+        save(".venv/bin/python", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        Path(".venv/bin/python").chmod(0o755)
+        save("app.py", "value = 1")
+        save("tests/test_main.py", "import app\ndef test_main(): assert app.value == 1")
+        marker = 'from pathlib import Path\nPath("unwanted").touch()\n'
+        save("tests/test_other.py", marker + "def test_other(): assert False")
+        save(
+            "tests/test_excluded.py", "import app\n" + marker + "def test_excluded(): assert False"
+        )
+        save("tests/conftest.py", 'collect_ignore = ["test_" + "excluded.py"]')
+        for pattern in ("tests", "tests/test_*.py"):
+            save("pyproject.toml", f'[tool.pytest.ini_options]\ntestpaths=["{pattern}"]\n')
+            cli("test", "--affected", "app.py")
+            assert not Path("unwanted").exists(), pattern
+        save(
+            "tests/conftest.py",
+            "import pytest\n@pytest.hookimpl(tryfirst=True)\n"
+            "def pytest_ignore_collect(collection_path):\n"
+            "    if collection_path.name == 'test_other.py': return False\n"
+            "    if collection_path.name == 'test_excluded.py': return True\n",
+        )
+        cli("test", "--affected", "app.py")
+        assert not Path("unwanted").exists()
+        print("pytest: unrelated and dynamically excluded tests are not imported")
