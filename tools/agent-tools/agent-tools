@@ -289,7 +289,7 @@ def report(stream, rc):
         print(f"L{num} {line}")
 
 
-def run_command(op, argv, view):
+def run_command(op, argv, view, *, cwd=None):
     opts = argparse.ArgumentParser(
         prog="agent-tools " + op, usage="%(prog)s [--save FILE] -- COMMAND ..."
     )
@@ -300,7 +300,7 @@ def run_command(op, argv, view):
     args = opts.parse_args(argv[:pos])
     with capture(args.save) as stream:
         ctx.announce_log(view, stream.name, custom=args.save is not None)
-        rc = subprocess.run(argv[pos + 1 :], stdout=stream, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(argv[pos + 1 :], cwd=cwd, stdout=stream, stderr=subprocess.STDOUT).returncode
         if op == "test":
             report(stream, rc)
         else:
@@ -313,6 +313,14 @@ def run_command(op, argv, view):
 
 
 def main(argv, view):
+    op = argv[0] if argv else ""
+    flags = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+    if op == "impact" or (op == "map" and "--related" in flags) or (
+        op == "test" and "--affected" in flags
+    ):
+        import impact
+        return impact.command(argv, view, run_command)
+
     if argv[:1] and argv[0] in ("map", "calls", "callers"):
         return navigation.command(argv)
     if argv[:2] == ["diff", "--symbols"]:
@@ -320,6 +328,8 @@ def main(argv, view):
     if argv and argv[0] in ("test", "run"):
         if argv[1:] in (["-h"], ["--help"]):
             print(f"agent-tools {argv[0]} [--save NEW_FILE] -- COMMAND [ARG ...]")
+            if argv[0] == "test":
+                print("agent-tools test --affected [--dry-run] [--save NEW_FILE] [PATH ...]")
             return
         return run_command(argv[0], argv[1:], view)
     if argv[:1] == ["diff"]:
@@ -329,7 +339,8 @@ def main(argv, view):
         epilog="Prefix with --tokens N, --full or --no-memory. Default: 1000 tokens, monitor: 400.",
     )
     sub = parser.add_subparsers(dest="op", required=True)
-    sub.add_parser("map", help="Project files, --symbols, --signatures, --find NAME")
+    sub.add_parser("map", help="Project files, --symbols, --signatures, --find NAME, --related [FILE[:NAME]]")
+    sub.add_parser("impact", help="Consumers and pytest tests for changes or paths")
     sub.add_parser("calls", help="Calls inside a Python or JavaScript definition")
     sub.add_parser("callers", help="Candidate call sites by name across the project")
     rd = sub.add_parser(
@@ -344,7 +355,7 @@ def main(argv, view):
         "file", nargs="?", type=Path
     )
     sub.add_parser("diff", help="Index, worktree, new paths, --symbols, --full")
-    sub.add_parser("test", help="[--save NEW_FILE] -- COMMAND ...")
+    sub.add_parser("test", help="[--save NEW_FILE] -- COMMAND ... or --affected [--dry-run]")
     sub.add_parser(
         "run", help="Run once, preserve exit and full log: [--save NEW_FILE] -- COMMAND ..."
     )

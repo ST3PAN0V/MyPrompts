@@ -15,12 +15,14 @@ CODE = (
     PROGRAM,
     "context_output.py",
     "navigation.py",
+    "impact.py",
+    "check_impact.py",
     "javascript.py",
     "check_context.py",
     "check_navigation.py",
 )
 PACKAGES = {
-    "lib": ("tree-sitter==0.26.1", "tree-sitter-javascript==0.25.0"),
+    "lib": ("tree-sitter==0.26.1", "tree-sitter-javascript==0.25.0", "tomli==2.5.0"),
     "tokenizer": ("tiktoken==0.14.0", "regex==2026.9.29"),
 }
 START = b"<!-- agent-tools sha256="
@@ -109,7 +111,7 @@ def check(folder, sources):
         # Do not let an inherited GIT_DIR, index or template redirect the test repository.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(TMPDIR=tmp, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        for name in ("check_navigation.py", "check_context.py"):
+        for name in ("check_navigation.py", "check_context.py", "check_impact.py"):
             run(folder / name, cwd=tmp, env=env)
 
 

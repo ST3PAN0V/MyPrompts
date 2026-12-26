@@ -415,6 +415,7 @@ def calls(args):
 def command(argv):
     parser = argparse.ArgumentParser(prog="agent-tools " + argv[0])
     if argv[0] == "map":
+        parser.epilog = "Связи: agent-tools map --related [FILE[:NAME] | NAME] [--limit N]"
         parser.add_argument("--symbols", action="store_true")
         parser.add_argument("--signatures", action="store_true")
         parser.add_argument("--find", metavar="NAME")
